@@ -76,7 +76,7 @@ function showSolution(){document.querySelector('#solution').hidden=false}
 function startDuel(){if(duelRunning||remaining<=0)return;duelRunning=true;duelStarted=Date.now();duelEnd=duelStarted+45000;document.querySelector('#duelStart').disabled=true;document.querySelector('#yes').disabled=false;document.querySelector('#pass').disabled=false;clock=setInterval(()=>{remaining=Math.max(0,(duelEnd-Date.now())/1000);updateTimer();if(!remaining)finishDuel()},60)}
 function duelStep(ok){if(!duelRunning)return;if(ok)correct++;else duelEnd-=3000;di++;remaining=Math.max(0,(duelEnd-Date.now())/1000);if(correct>=duelTarget||di>=duelDeck[duel].length||remaining<=0){finishDuel();return}renderDuel();document.querySelector('#duelStart').disabled=true;document.querySelector('#yes').disabled=false;document.querySelector('#pass').disabled=false}
 function finishDuel(){stopClock();duelRunning=false;let elapsed=45-remaining;duelResults[duel]={correct,elapsed,finished:correct>=duelTarget};if(duel===0){shell('time','<div class="panel"><h3>Первый заход завершён</h3><p>'+esc(teams[0])+' · '+correct+' верно · '+elapsed.toFixed(1)+' с</p><button class="primary" onclick="duel=1;initDuel()">Заход второй команды</button></div>')}else{let a=duelResults[0],b=duelResults[1];let win=a.finished!==b.finished?(a.finished?0:1):a.finished?(a.elapsed===b.elapsed?-1:a.elapsed<b.elapsed?0:1):(a.correct===b.correct?-1:a.correct>b.correct?0:1);shell('time','<div class="panel"><h3>Итоги дуэли</h3>'+duelResults.map((r,i)=>'<p>'+esc(teams[i])+' · '+r.correct+' верно · '+r.elapsed.toFixed(1)+' с</p>').join('')+'<h2>'+(win<0?'Ничья':'Победила '+esc(teams[win]))+'</h2><div class="actions">'+(win<0?'':'<button class="primary" onclick="score('+win+',1);this.disabled=true">Начислить очко</button>')+'<button onclick="timeSetup()">Новая дуэль</button></div></div>')}}
-let capture=null,video=null,rail=null,crop={x:0,y:0,w:1,h:1},detected=[],detector=null,frame=0,lastDetect=0,preview=null;
+let capture=null,video=null,rail=null,crop={x:0,y:0,w:1,h:1},detected=[],detector=null,visionDetector=null,frame=0,lastDetect=0,preview=null;
 function cameraSetup(){
  let d=document.createElement('dialog');d.style.width='min(660px,94vw)';
  d.innerHTML='<h3>Окна видео</h3><p class="notice">Можно захватить окно Discord с видео участников. Выберите область с лицами на предпросмотре. Затем демонстрируйте вкладку игры в Discord.</p><div id="cropArea"></div><p id="captureStatus" class="notice"></p><div class="actions"><button class="primary" id="captureStart">Выбрать окно</button><button id="captureStop">Отключить</button><button id="captureClose">Закрыть</button></div>';
@@ -90,6 +90,7 @@ function cameraSetup(){
    stream.getVideoTracks()[0].onended=stopCapture;
    try{detector=typeof FaceDetector!=='undefined'?new FaceDetector({fastMode:true,maxDetectedFaces:8}):null}catch(e){detector=null}
    makeRail();drawRail();
+   if(!detector&&/^https?:$/.test(location.protocol))loadVision(stream,d.querySelector('#captureStatus'));
    let area=d.querySelector('#cropArea');area.innerHTML='<p class="notice">Протяните мышью по изображению, чтобы выбрать область видео.</p><canvas id="cropCanvas"></canvas><button id="applyCrop" class="primary">Применить область</button>';
    let canvas=area.querySelector('canvas'),ctx=canvas.getContext('2d'),start=null,rect=null;
    canvas.width=640;canvas.height=Math.round(640*(video.videoHeight||9)/(video.videoWidth||16));
@@ -99,20 +100,21 @@ function cameraSetup(){
    canvas.onpointermove=e=>{if(!start)return;let p=pos(e);rect={x:Math.min(start.x,p.x),y:Math.min(start.y,p.y),w:Math.abs(start.x-p.x),h:Math.abs(start.y-p.y)}};
    canvas.onpointerup=()=>{start=null};
    area.querySelector('#applyCrop').onclick=()=>{if(rect&&rect.w>.03&&rect.h>.03)crop=rect;detected=[];d.close()};
-   d.querySelector('#captureStatus').textContent=detector?'Попытка автоматического выделения лиц включена.':'Режим области видео. Выберите область с галереей участников.';
+   d.querySelector('#captureStatus').textContent=detector?'Автоматическое выделение лиц включено.':/^https?:$/.test(location.protocol)?'Загрузка распознавания лиц. Можно выбрать область видео.':'Выберите область видео. В автономном файле распознавание зависит от браузера.';
    paint();
   }catch(e){d.querySelector('#captureStatus').textContent='Захват не начат. Проверьте разрешение браузера.'}
  };
  d.showModal()
 }
 function makeRail(){if(!rail){rail=document.createElement('aside');rail.id='videoRail';document.body.append(rail)}document.body.classList.add('withVideo')}
-function stopCapture(){if(frame)cancelAnimationFrame(frame);frame=0;if(capture)capture.getTracks().forEach(t=>t.stop());capture=null;video=null;detected=[];detector=null;document.body.classList.remove('withVideo');if(rail)rail.innerHTML=''}
+function stopCapture(){if(visionDetector){try{visionDetector.close()}catch(e){}visionDetector=null}if(frame)cancelAnimationFrame(frame);frame=0;if(capture)capture.getTracks().forEach(t=>t.stop());capture=null;video=null;detected=[];detector=null;document.body.classList.remove('withVideo');if(rail)rail.innerHTML=''}
 function drawRail(){
  if(!video||!capture)return;
  let now=performance.now();
  if(now-lastDetect>450){
   lastDetect=now;
-  if(detector)detector.detect(video).then(f=>{detected=f.map(z=>z.boundingBox)}).catch(()=>{detector=null;detected=[]});
+  if(visionDetector){try{let result=visionDetector.detectForVideo(video,now);detected=result.detections.filter(d=>d.boundingBox).map(d=>({x:d.boundingBox.originX,y:d.boundingBox.originY,width:d.boundingBox.width,height:d.boundingBox.height}))}catch(e){detected=[]}}
+  else if(detector)detector.detect(video).then(f=>{detected=f.map(z=>z.boundingBox)}).catch(()=>{detector=null;detected=[]});
   let vw=video.videoWidth,vh=video.videoHeight;
   if(vw&&vh){
    let bounds={x:crop.x*vw,y:crop.y*vh,w:crop.w*vw,h:crop.h*vh};
@@ -149,3 +151,17 @@ function saveState(){try{localStorage.setItem('family-games-scores',JSON.stringi
 function loadState(){try{let s=JSON.parse(localStorage.getItem('family-games-scores'));if(s&&Array.isArray(s.teams)&&s.teams.length===2&&Array.isArray(s.scores)&&s.scores.length===2){teams=s.teams.map(String);scores=s.scores.map(n=>Number(n)||0)}}catch(e){}}
 function help(){dialog('Как играть','<div style="max-height:60vh;overflow:auto"><p>Один ведущий открывает зал и показывает вкладку в Discord или Телемосте. Остальные смотрят трансляцию и отвечают голосом. Если открыть сайт отдельно, у каждого будет своё поле.</p><p><strong>Кодовые имена</strong> Капитаны дают подсказки. Скопируйте ключ каждой команды и отправьте капитану лично. Открывайте угаданные карты нажатием.</p><p><strong>Alias</strong> Объясняйте слова без однокоренных слов. Ведущий запускает таймер и отмечает ответы.</p><p><strong>Шляпа</strong> Один набор проходит трижды. Сначала объясняйте, затем одним словом, затем жестами.</p><p><strong>Крокодил</strong> Показывайте слово жестами без звуков.</p><p><strong>Своя игра</strong> Выберите тему и стоимость, откройте ответ и начислите очки.</p><p><strong>Экивоки</strong> Бросьте кубик и выполните задание клетки. Лепку можно показать руками или заменить рисунком.</p><p><strong>Время — деньги</strong> Забаньте темы, выберите категорию и проведите два захода. Пас отнимает 3 секунды.</p></div>',()=>{})}
 loadState();home();
+
+async function loadVision(stream,status){
+ if(status)status.textContent='Загрузка распознавания лиц…';
+ let instance=null;
+ try{
+  const base=new URL('vision/',location.href);
+  const {FaceDetector:MediaFaceDetector,FilesetResolver}=await import(new URL('vision_bundle.mjs',base).href);
+  const files=await FilesetResolver.forVisionTasks(new URL('wasm',base).href);
+  instance=await MediaFaceDetector.createFromOptions(files,{baseOptions:{modelAssetPath:new URL('face.tflite',base).href,delegate:'CPU'},runningMode:'VIDEO',minDetectionConfidence:0.5});
+  if(capture!==stream){instance.close();return}
+  visionDetector=instance;
+  if(status)status.textContent='Распознавание лиц включено. Выберите область видео.';
+ }catch(e){if(instance)try{instance.close()}catch(_){}if(status)status.textContent='Распознавание недоступно. Выбранная область будет показана целиком.'}
+}
